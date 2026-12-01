@@ -1666,6 +1666,14 @@ h1, h2, h3, h4, .brand-title {
             <button id="btn-audio-replay" class="btn-secondary btn-sm">
               &#8635; Replay Snippet
             </button>
+            <div class="sync-tuner-group" style="display:inline-flex; align-items:center; gap:0.35rem; background:rgba(13,13,15,0.65); border:1px solid var(--border-metallic); padding:0.25rem 0.5rem; border-radius:6px;" title="Ajuste fino do início do trecho">
+              <span style="font-size:0.72rem; color:var(--text-muted); font-weight:700; letter-spacing:0.05em;">SYNC:</span>
+              <button type="button" class="btn-secondary btn-xs" id="btn-sync-m2">-2s</button>
+              <button type="button" class="btn-secondary btn-xs" id="btn-sync-m05">-0.5s</button>
+              <button type="button" class="btn-secondary btn-xs" id="btn-sync-p05">+0.5s</button>
+              <button type="button" class="btn-secondary btn-xs" id="btn-sync-p2">+2s</button>
+              <button type="button" class="btn-outline btn-xs" id="btn-sync-now" title="Usar o segundo atual do vídeo como início">Marcar Aqui</button>
+            </div>
             <label class="volume-control" title="Volume">
               <svg class="icon-xs"><use href="#icon-volume"></use></svg>
               <input type="range" id="audio-volume" min="0" max="100" value="80" />
@@ -1690,10 +1698,6 @@ h1, h2, h3, h4, .brand-title {
 
       <!-- Interactive Challenge Arena -->
       <div class="challenge-arena metallic-card" id="challenge-arena">
-        <!-- Beat Timer Bar -->
-        <div class="beat-timer-container">
-          <div class="beat-timer-fill" id="beat-timer-bar"></div>
-        </div>
 
         <div id="challenge-content" class="challenge-body">
           <!-- Dynamically injected Stage 1, 2, or 3 UI -->
@@ -1774,7 +1778,7 @@ h1, h2, h3, h4, .brand-title {
           <span class="tut-num">02</span>
           <div>
             <h3>3 Progressive Encore Stages</h3>
-            <p>Conquer <strong>Riff Listening Gap-Fill</strong>, <strong>Meaning &amp; Idioms Quiz</strong>, and <strong>Encore Sentence Builder</strong> before the beat bar drains.</p>
+            <p>Conquer <strong>Riff Listening Gap-Fill</strong>, <strong>Meaning &amp; Idioms Quiz</strong>, and <strong>Encore Sentence Builder</strong> at your own pace with fine-tuned audio sync.</p>
           </div>
         </div>
         <div class="tut-step">
@@ -2525,6 +2529,7 @@ const DEFAULT_STATE = {
     "breaking-the-law": 920,
     "highway-to-hell": 780
   },
+  customSync: {},
   unlockedBadges: ["iron-linguist", "law-breaker"],
   vaultWords: [
     {
@@ -2615,6 +2620,24 @@ class StorageManager {
     return newlyUnlocked;
   }
 
+  getTrackTiming(song) {
+    if (!this.state.customSync) this.state.customSync = {};
+    const saved = this.state.customSync[song.id];
+    if (saved && typeof saved.startTime === "number") {
+      return { startTime: saved.startTime, endTime: saved.endTime };
+    }
+    return { startTime: song.startTime, endTime: song.endTime };
+  }
+
+  saveTrackTiming(songId, startTime, endTime) {
+    if (!this.state.customSync) this.state.customSync = {};
+    this.state.customSync[songId] = {
+      startTime: Math.max(0, +startTime.toFixed(1)),
+      endTime: Math.max(2, +endTime.toFixed(1))
+    };
+    this.save();
+  }
+
   getPlayerRank() {
     const xp = this.state.xp;
     if (xp >= 5000) return "Metal God";
@@ -2627,7 +2650,7 @@ class StorageManager {
 const storage = new StorageManager();
 
 class MediaPlayer {
-  constructor({ onPlaybackStateChange, onYouTubeError }) {
+  constructor({ onPlaybackStateChange, onYouTubeError, onTimingUpdated }) {
     this.ytPlayer = null;
     this.ytReady = false;
     this.pendingTrack = null;
@@ -2636,6 +2659,8 @@ class MediaPlayer {
     this.localObjectUrl = null;
 
     this.currentTrack = null;
+    this.activeStart = 0;
+    this.activeEnd = 15;
     this.snippetInterval = null;
     this.volume = 80;
     this.isPlaying = false;
@@ -2643,6 +2668,7 @@ class MediaPlayer {
 
     this.onPlaybackStateChange = onPlaybackStateChange || (() => {});
     this.onYouTubeError = onYouTubeError || (() => {});
+    this.onTimingUpdated = onTimingUpdated || (() => {});
 
     this.audioCtx = null;
     this.initYouTubeAPI();
@@ -2731,6 +2757,11 @@ class MediaPlayer {
 
   loadTrack(track) {
     this.currentTrack = track;
+    const timing = storage.getTrackTiming(track);
+    this.activeStart = timing.startTime;
+    this.activeEnd = timing.endTime;
+    this.onTimingUpdated(this.activeStart, this.activeEnd);
+
     this.usedSearchFallback = false;
     this.clearSnippetMonitor();
     this.setPlayingState(false);
@@ -2747,16 +2778,57 @@ class MediaPlayer {
     }
 
     try {
-      // Cue the original video at the exact snippet timestamp so the user can unpause to start the challenge
       this.ytPlayer.cueVideoById({
         videoId: track.youtubeId,
-        startSeconds: track.startTime,
-        endSeconds: track.endTime
+        startSeconds: Math.floor(this.activeStart),
+        endSeconds: Math.ceil(this.activeEnd)
       });
       this.ytPlayer.setVolume(this.volume);
       this.startSnippetMonitor();
     } catch (e) {
       this.onYouTubeError();
+    }
+  }
+
+  adjustSyncOffset(deltaSeconds) {
+    if (!this.currentTrack) return;
+    const duration = Math.max(6, this.activeEnd - this.activeStart);
+    const nextStart = Math.max(0, +(this.activeStart + deltaSeconds).toFixed(1));
+    const nextEnd = +(nextStart + duration).toFixed(1);
+    this.applyNewTiming(nextStart, nextEnd);
+  }
+
+  setStartToCurrentPosition() {
+    if (!this.currentTrack) return;
+    let cur = null;
+    if (this.mode === "local" && this.localAudio.src) {
+      cur = this.localAudio.currentTime;
+    } else if (this.ytReady && this.ytPlayer && typeof this.ytPlayer.getCurrentTime === "function") {
+      cur = this.ytPlayer.getCurrentTime();
+    }
+    if (typeof cur === "number" && !Number.isNaN(cur)) {
+      const duration = Math.max(6, this.activeEnd - this.activeStart);
+      const nextStart = Math.max(0, +cur.toFixed(1));
+      const nextEnd = +(nextStart + duration).toFixed(1);
+      this.applyNewTiming(nextStart, nextEnd);
+    }
+  }
+
+  applyNewTiming(start, end) {
+    this.activeStart = start;
+    this.activeEnd = end;
+    storage.saveTrackTiming(this.currentTrack.id, start, end);
+    this.onTimingUpdated(start, end);
+
+    if (this.mode === "local" && this.localAudio.src) {
+      this.localAudio.currentTime = start;
+      this.localAudio.play().catch(() => {});
+      return;
+    }
+
+    if (this.ytReady && this.ytPlayer && typeof this.ytPlayer.seekTo === "function") {
+      this.ytPlayer.seekTo(start, true);
+      this.ytPlayer.playVideo();
     }
   }
 
@@ -2775,9 +2847,8 @@ class MediaPlayer {
 
   playLocalSnippet() {
     if (!this.localAudio.src) return;
-    const start = this.currentTrack ? Math.min(this.currentTrack.startTime, 15) : 0;
     try {
-      this.localAudio.currentTime = start;
+      this.localAudio.currentTime = this.activeStart;
     } catch (_) {}
     this.localAudio.play().catch(() => {});
     this.startSnippetMonitor();
@@ -2792,17 +2863,15 @@ class MediaPlayer {
 
       if (this.mode === "youtube" && this.ytPlayer && typeof this.ytPlayer.getCurrentTime === "function") {
         const cur = this.ytPlayer.getCurrentTime();
-        if (!this.usedSearchFallback && cur >= this.currentTrack.endTime) {
-          this.ytPlayer.seekTo(this.currentTrack.startTime, true);
+        if (cur >= this.activeEnd) {
+          this.ytPlayer.seekTo(this.activeStart, true);
         }
       } else if (this.mode === "local") {
-        const duration = this.currentTrack.endTime - this.currentTrack.startTime;
-        const start = Math.min(this.currentTrack.startTime, 15);
-        if (this.localAudio.currentTime >= start + duration) {
-          this.localAudio.currentTime = start;
+        if (this.localAudio.currentTime >= this.activeEnd) {
+          this.localAudio.currentTime = this.activeStart;
         }
       }
-    }, 400);
+    }, 250);
   }
 
   clearSnippetMonitor() {
@@ -2839,7 +2908,7 @@ class MediaPlayer {
       return;
     }
     if (this.ytReady && this.ytPlayer && typeof this.ytPlayer.seekTo === "function") {
-      this.ytPlayer.seekTo(this.usedSearchFallback ? 0 : this.currentTrack.startTime, true);
+      this.ytPlayer.seekTo(this.activeStart, true);
       this.ytPlayer.playVideo();
     }
   }
@@ -2932,11 +3001,7 @@ class GameEngine {
     this.maxCombo = 1;
     this.crowdEnergy = 100;
 
-    this.timerDuration = 22;
-    this.timeLeft = 22;
-    this.timerInterval = null;
     this.stageLocked = false;
-    this.waitingForAudioStart = false;
     this.selectedWords = [];
   }
 
@@ -2948,69 +3013,23 @@ class GameEngine {
     this.maxCombo = 1;
     this.crowdEnergy = 100;
     this.stageLocked = false;
-    this.waitingForAudioStart = true;
     this.selectedWords = [];
 
     this.mediaPlayer.loadTrack(song);
-    this.beginStage(1, true);
+    this.beginStage(1);
   }
 
-  onAudioStarted() {
-    if (this.waitingForAudioStart && !this.stageLocked) {
-      this.waitingForAudioStart = false;
-      const notice = document.getElementById("wait-play-notice");
-      if (notice) notice.classList.add("hidden");
-      this.startBeatTimer();
-    }
-  }
-
-  beginStage(stageNum, waitForPlay = false) {
+  beginStage(stageNum) {
     this.stage = stageNum;
     this.stageLocked = false;
-    this.waitingForAudioStart = waitForPlay;
     this.selectedWords = [];
-    this.timerDuration = stageNum === 3 ? 28 : 22;
-    this.timeLeft = this.timerDuration;
-
-    const bar = document.getElementById("beat-timer-bar");
-    if (bar) bar.style.width = "100%";
 
     this.onUpdateHUD(this.getMetrics());
-    this.onRenderStage(this.song, this.stage, this.selectedWords, this.waitingForAudioStart);
-
-    if (!waitForPlay) {
-      this.startBeatTimer();
-    } else {
-      this.stopBeatTimer();
-    }
-  }
-
-  startBeatTimer() {
-    this.stopBeatTimer();
-    const tickMs = 100;
-    this.timerInterval = setInterval(() => {
-      if (this.stageLocked || this.waitingForAudioStart) return;
-      this.timeLeft = Math.max(0, +(this.timeLeft - 0.1).toFixed(1));
-      const pct = (this.timeLeft / this.timerDuration) * 100;
-      const bar = document.getElementById("beat-timer-bar");
-      if (bar) bar.style.width = `${pct}%`;
-
-      if (this.timeLeft <= 0) {
-        this.handleWrongAnswer("Time ran out on the beat bar!");
-      }
-    }, tickMs);
-  }
-
-  stopBeatTimer() {
-    if (this.timerInterval) {
-      clearInterval(this.timerInterval);
-      this.timerInterval = null;
-    }
+    this.onRenderStage(this.song, this.stage, this.selectedWords);
   }
 
   submitStage1(chosenWord) {
     if (this.stageLocked) return;
-    this.waitingForAudioStart = false;
     const isCorrect = chosenWord.toLowerCase() === this.song.stage1.blankWord.toLowerCase();
     if (isCorrect) {
       this.handleCorrectAnswer(`Nailed it! "${this.song.stage1.blankWord}" fits the riff.`);
@@ -3037,7 +3056,7 @@ class GameEngine {
     } else {
       this.selectedWords.push(wordIndex);
     }
-    this.onRenderStage(this.song, this.stage, this.selectedWords, false);
+    this.onRenderStage(this.song, this.stage, this.selectedWords);
   }
 
   submitStage3() {
@@ -3053,11 +3072,9 @@ class GameEngine {
 
   handleCorrectAnswer(message) {
     this.stageLocked = true;
-    this.stopBeatTimer();
     this.mediaPlayer.playSuccessChord();
 
-    const speedBonus = Math.round(this.timeLeft * 10);
-    const earned = (200 + speedBonus) * this.combo;
+    const earned = 250 * this.combo;
     this.score += earned;
     this.combo = Math.min(4, this.combo + 1);
     this.maxCombo = Math.max(this.maxCombo, this.combo);
@@ -3068,7 +3085,6 @@ class GameEngine {
 
   handleWrongAnswer(message) {
     this.stageLocked = true;
-    this.stopBeatTimer();
     this.mediaPlayer.playErrorBuzz();
 
     this.combo = 1;
@@ -3103,7 +3119,7 @@ class GameEngine {
     document.getElementById("btn-next-stage").addEventListener("click", () => {
       feedbackEl.classList.add("hidden");
       if (this.stage < 3) {
-        this.beginStage(this.stage + 1, false);
+        this.beginStage(this.stage + 1);
       } else {
         this.finishShow();
       }
@@ -3111,7 +3127,6 @@ class GameEngine {
   }
 
   finishShow() {
-    this.stopBeatTimer();
     this.mediaPlayer.stopAll();
     const newlyUnlocked = this.storage.recordSongCompletion({
       song: this.song,
@@ -3129,7 +3144,6 @@ class GameEngine {
   }
 
   abortShow() {
-    this.stopBeatTimer();
     this.mediaPlayer.stopAll();
   }
 
@@ -3261,7 +3275,7 @@ class UIRenderer {
     }
   }
 
-  renderChallenge(song, stage, selectedWords = [], waitingForAudioStart = false) {
+  renderChallenge(song, stage, selectedWords = []) {
     const container = document.getElementById("challenge-content");
     const feedback = document.getElementById("challenge-feedback");
     if (feedback) feedback.classList.add("hidden");
@@ -3269,10 +3283,7 @@ class UIRenderer {
     if (stage === 1) {
       const s1 = song.stage1;
       container.innerHTML = `
-        <div id="wait-play-notice" class="${waitingForAudioStart ? "" : "hidden"}" style="background:rgba(255,183,3,0.12); border:1px solid rgba(255,183,3,0.45); color:var(--accent-gold); padding:0.6rem 0.9rem; border-radius:6px; margin-bottom:0.9rem; font-size:0.88rem; font-weight:600;">
-          &#9654; Despause o vídeo acima ou clique em <strong>Play / Pause</strong> para ouvir o trecho original e iniciar o cronômetro!
-        </div>
-        <p class="stage-prompt-label">STAGE 1 OF 3 • RIFF LISTENING &amp; GAP-FILL</p>
+<p class="stage-prompt-label">STAGE 1 OF 3 • RIFF LISTENING &amp; GAP-FILL</p>
         <h3>${s1.prompt}</h3>
         <div class="lyric-snippet-box">
           “${s1.snippetBefore}<span class="lyric-blank">_____</span>${s1.snippetAfter}”
@@ -3426,17 +3437,19 @@ class RiffLinguaApp {
         if (srcLabel) {
           srcLabel.textContent = mode === "local" ? "LOCAL MP3 AUDIO" : "YOUTUBE ORIGINAL AUDIO";
         }
-        if (isPlaying && this.engine) {
-          this.engine.onAudioStarted();
-        }
       },
       onYouTubeError: () => {
         const banner = document.getElementById("audio-fallback-banner");
         if (banner) banner.classList.remove("hidden");
       },
-      onYouTubeError: () => {
-        const banner = document.getElementById("audio-fallback-banner");
-        if (banner) banner.classList.remove("hidden");
+      onTimingUpdated: (start, end) => {
+        const fmt = (sec) => {
+          const m = Math.floor(sec / 60);
+          const s = (sec % 60).toFixed(1).padStart(4, "0");
+          return `${m}:${s}`;
+        };
+        const tsEl = document.getElementById("audio-timestamp-label");
+        if (tsEl) tsEl.textContent = `Snippet: ${fmt(start)} – ${fmt(end)}`;
       }
     });
 
@@ -3451,7 +3464,7 @@ class RiffLinguaApp {
     this.engine = new GameEngine({
       mediaPlayer: this.mediaPlayer,
       storage,
-      onRenderStage: (song, stage, selectedWords, wait) => this.ui.renderChallenge(song, stage, selectedWords, wait),
+      onRenderStage: (song, stage, selectedWords) => this.ui.renderChallenge(song, stage, selectedWords),
       onUpdateHUD: (metrics) => this.ui.updateStageMetrics(metrics),
       onGameOver: (song, score) => this.showGameOverModal(song, score),
       onVictory: (summary) => this.showVictoryModal(summary)
@@ -3605,6 +3618,22 @@ class RiffLinguaApp {
 
     document.getElementById("btn-audio-replay").addEventListener("click", () => {
       this.mediaPlayer.replaySnippet();
+    });
+
+    document.getElementById("btn-sync-m2").addEventListener("click", () => {
+      this.mediaPlayer.adjustSyncOffset(-2);
+    });
+    document.getElementById("btn-sync-m05").addEventListener("click", () => {
+      this.mediaPlayer.adjustSyncOffset(-0.5);
+    });
+    document.getElementById("btn-sync-p05").addEventListener("click", () => {
+      this.mediaPlayer.adjustSyncOffset(0.5);
+    });
+    document.getElementById("btn-sync-p2").addEventListener("click", () => {
+      this.mediaPlayer.adjustSyncOffset(2);
+    });
+    document.getElementById("btn-sync-now").addEventListener("click", () => {
+      this.mediaPlayer.setStartToCurrentPosition();
     });
 
     document.getElementById("audio-volume").addEventListener("input", (e) => {
